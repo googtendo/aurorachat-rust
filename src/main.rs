@@ -5,20 +5,28 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::thread;
 use std::env;
+use std::path::PathBuf;
+use std::fs;
 
-fn on_data(data: &[u8], messages: &str) -> String {
+fn on_data(data: &[u8], messages: &str, motd: &mut Option<String>, rules: &mut Option<String>) -> String {
     let msg = String::from_utf8_lossy(data);
     let mut returnstr: String = messages.to_owned();
     for line in msg.split("\n").collect::<Vec<_>>() {
         if line.starts_with("msg") && line.split("|").count() == 6 {
             let parts = line.split('|').collect::<Vec<_>>();
             let platform = urldecode(parts[4]);
+            let timestamp = timestamp(parts[3]);
             let formatted_msg = if platform.is_empty() {
-                format!("<{}>: {}", parts[1], urldecode(parts[2]))
+                format!("[{}] <{}>: {}", timestamp, parts[1], urldecode(parts[2]))
             } else {
-                format!("({}) <{}>: {}", platform, parts[1], urldecode(parts[2]))
+                format!("[{}] ({}) <{}>: {}", timestamp, platform, parts[1], urldecode(parts[2]))
             };
             returnstr = returnstr + "\n" + &formatted_msg;
+        }
+        else if let Some(response) = line.strip_prefix("motd|") {
+            *motd = Some(urldecode(response.trim_end_matches('\r').trim_end_matches('|')));
+        } else if let Some(response) = line.strip_prefix("rules|") {
+            *rules = Some(urldecode(response.trim_end_matches('\r').trim_end_matches('|')));
         }
     }
     return returnstr;
@@ -46,15 +54,116 @@ fn urldecode(s: &str) -> String {
     return res;
 }
 
+
+fn v7_encode(s: &str) -> String {
+    let mut result = String::new();
+
+    for byte in s.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+            result.push(byte as char);
+        } else {
+            result.push_str(&format!("%{:02X}", byte));
+        }
+    }
+
+    result
+}
+
+fn uploadembed(server: &str, username: &str, password: &str, path: PathBuf) -> Result<String, String> {
+    let content_type = match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        _ => return Err("unsupported image format".to_string()),
+    };
+    let data = fs::read(&path).map_err(|e| e.to_string())?;
+    if data.len() > 1024 * 1024 {
+        return Err("image exceeds 1mb".to_string());
+    }
+    let auth = format!("V7 {}|{}|", v7_encode(username), v7_encode(password));
+    let response = reqwest::blocking::Client::new()
+    .post(format!("{}/embeds", server))
+    .header("Authorization", auth)
+    .header("Content-Type", content_type)
+    .body(data)
+    .send()
+    .map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("Upload failed: HTTP {}", response.status()));
+    }
+    let embed_id = response.text().map_err(|e| e.to_string())?;
+    Ok(format!("{}/embeds/{}", server, embed_id.trim()))
+}
+
+fn logaccount(username: &str, password: &str) {
+    if let Ok(entry) = keyring::Entry::new("aurorachat", "login") {
+        let _ = entry.set_password(&format!("{}\n{}", username, password));
+    }
+}
+
+fn loadaccount() -> Option<(String, String)> {
+    let entry = keyring::Entry::new("aurorachat", "login").ok()?;
+    let saved = entry.get_password().ok()?;
+    let (username, password) = saved.split_once('\n')?;
+
+    Some((username.to_string(), password.to_string()))
+}
+
+#[cfg(windows)]
+type TimeT = i64;
+
+#[cfg(unix)]
+type TimeT = std::os::raw::c_long;
+
+unsafe extern "C" {
+    fn localtime(timer: *const TimeT) -> *mut std::ffi::c_void;
+
+    fn strftime(
+        buffer: *mut std::ffi::c_char,
+        maxsize: usize,
+        format: *const std::ffi::c_char,
+            timeptr: *const std::ffi::c_void,
+    ) -> usize;
+}
+
+fn timestamp(timestamp: &str) -> String {
+    let Ok(value) = timestamp.parse::<i64>() else {
+        return timestamp.to_string();
+    };
+
+    let value = value as TimeT;
+    let mut buffer = [0u8; 16];
+    let format = b"%H:%M\0";
+
+    unsafe {
+        let timeinfo = localtime(&value);
+        if timeinfo.is_null() {
+            return timestamp.to_string();
+        }
+        let len = strftime(
+            buffer.as_mut_ptr().cast(),
+                           buffer.len(),
+                           format.as_ptr().cast(),
+                               timeinfo,
+        );
+        if len == 0 {
+            return timestamp.to_string();
+        }
+        String::from_utf8_lossy(&buffer[..len]).into_owned()
+    }
+}
+
 fn main() -> eframe::Result {
     let args: Vec<String> = env::args().collect();
-    let mut stream = TcpStream::connect("144.217.26.87:7070").expect("Failed to connect...");
-    if args.len() > 1 {
-        println!("Connecting to {}", args[1]);
-        stream = TcpStream::connect(&args[1]).expect("Failed to connect...");
-    } else {
-        println!("No custom address provided, using: 144.217.26.87:7070");
-    }
+    let server_address = args.get(1)
+    .cloned()
+    .unwrap_or_else(|| "144.217.26.87:7070".to_string());
+    let server_host = server_address.rsplit_once(':')
+    .map(|(host, _)| host)
+    .unwrap_or(&server_address);
+    let http_server = format!("http://{}:7080", server_host);
+    println!("Connecting to {}", server_address);
+    let mut stream = TcpStream::connect(&server_address).expect("Failed to connect...");
 
     println!("Connected!");
     println!("Welcome to AuroraChat Windows!");
@@ -79,29 +188,60 @@ fn main() -> eframe::Result {
     // spawn thread for reading
     let mut stream_clone = stream.try_clone().expect("Failed to clone stream.");
     let messages = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let motd = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let rules = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
     let messages_thread = messages.clone();
+    let motd_thread = motd.clone();
+    let rules_thread = rules.clone();
     thread::spawn(move || {
         let mut buf = [0u8; 2048];
         loop {
             match stream_clone.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let new_msg = on_data(&buf[..n], &messages_thread.lock().unwrap());
-                    *messages_thread.lock().unwrap() = new_msg;
+                    let mut messages = messages_thread.lock().unwrap();
+                    let mut motd = motd_thread.lock().unwrap();
+                    let mut rules = rules_thread.lock().unwrap();
+                    let new_msg = on_data(&buf[..n], &messages, &mut motd, &mut rules);
+                    *messages = new_msg;
                 }
                 Err(_) => break,
             }
         }
     });
-    
+
     let mut username: String = String::new();
     let mut password: String = String::new();
+    if let Some((saved_user, saved_pass)) = loadaccount() {
+        username = saved_user;
+        password = saved_pass;
+        let _ = stream.write_all(
+            format!("login|{}|{}|\njoin|general|\nhistory|\n", username, password).as_bytes()
+        );
+        screen = 1;
+    }
     let mut message: String = String::new();
     let mut channel: String = "general".to_string();
     let options = eframe::NativeOptions::default();
+    let (upload_tx, upload_rx) = std::sync::mpsc::channel::<Result<String, String>>();
+    let mut uploading = false;
+    let mut upload_status = String::new();
+    let mut motdsee = false;
+    let mut rulesee = false;
+    let mut motdread = String::new();
+    let mut ruleread = String::new();
     eframe::run_ui_native("AuroraChat Windows", options, move |ctx, _frame| {
         ctx.set_visuals(egui::Visuals::dark());
         egui_extras::install_image_loaders(ctx);
+        if let Some(response) = motd.lock().unwrap().take() {
+            motdread = response;
+        }
+        if let Some(response) = rules.lock().unwrap().take() {
+            ruleread = response;
+        }
+        if (motdsee && motdread  == "loading") || (rulesee && ruleread == "loading") {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         egui::CentralPanel::default().show(ctx, |ui| {
             if screen == 0 {
                 ui.heading("login/signup");
@@ -109,18 +249,67 @@ fn main() -> eframe::Result {
                 ui.add(egui::TextEdit::singleline(&mut password).desired_width(256.0).hint_text("Password").password(true));
                 ui.horizontal(|ui| {
                     if ui.button("Log In").clicked() {
+                        logaccount(&username, &password);
                         let _ = stream.write_all(&format!("login|{}|{}|\njoin|general|\nhistory|\n", username, password).into_bytes());
                         screen = 1
                     }
                     if ui.button("Sign Up").clicked() {
+                        logaccount(&username, &password);
                         let _ = stream.write_all(&format!("register|{}|{}|\njoin|general|\nhistory|\n", username, password).into_bytes());
                         screen = 1
                     }
                 });
             } else if screen == 1 {
+                if let Ok(result) = upload_rx.try_recv() {
+                    uploading = false;
+                    match result {
+                        Ok(url) => {
+                            let _ = stream.write_all(format!("msg|{}\n", url).as_bytes());
+                            upload_status = "uploaded".to_string();
+                        }
+                        Err(error) => {
+                            upload_status = error;
+                        }
+                    }
+                }
                 ui.horizontal(|ui| {
                     ui.heading("#");
                     let textedit = ui.add(egui::TextEdit::singleline(&mut channel).desired_width(256.0));
+
+                    if ui.add_enabled(!uploading, egui::Button::new("Upload Image")).clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Images", &["png", "jpg", "jpeg", "gif"])
+                            .pick_file()
+                            {
+                                let tx = upload_tx.clone();
+                                let server = http_server.clone();
+                                let user = username.clone();
+                                let pass = password.clone();
+                                uploading = true;
+                                upload_status = "uploading".to_string();
+                                thread::spawn(move || {
+                                    let result = uploadembed(&server, &user, &pass, path);
+                                    let _ = tx.send(result);
+                                });
+                            }
+                    }
+                    if uploading {
+                        ui.spinner();
+                    }
+                    if !motdsee && !rulesee {
+                        if ui.button("motd").clicked() {
+                            *motd.lock().unwrap() = None;
+                            motdread = "loading".to_string();
+                            motdsee = true;
+                            let _ = stream.write_all(b"motd|\n");
+                        }
+                        if ui.button("rules").clicked() {
+                            *rules.lock().unwrap() = None;
+                            ruleread = "loading".to_string();
+                            rulesee = true;
+                            let _ = stream.write_all(b"rules|\n");
+                        }
+                    }
                     if textedit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && channel != "" {
                         // change channel
                         let _ = stream.write_all(b"part|\n");
@@ -128,6 +317,18 @@ fn main() -> eframe::Result {
                         let _ = stream.write_all(&format!("join|{}|\nhistory|", channel).into_bytes());
                     }
                 });
+                if motdsee || rulesee {
+                    ui.horizontal(|ui| {
+                        ui.heading(if motdsee { "motd" } else { "rules" });
+                        if ui.button("back").clicked() {
+                            motdsee = false;
+                            rulesee = false;
+                        }
+                    });
+                    ScrollArea::vertical().show(ui, |ui| {
+                        ui.label(if motdsee { &motdread } else { &ruleread });
+                    });
+                } else {
                 let input_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y * 2.0;
                 ScrollArea::vertical()
                     .auto_shrink(false)
@@ -156,7 +357,6 @@ fn main() -> eframe::Result {
                                                     );
                                                 });
                                             });
-
                                             ui.add_space(8.0);
                                         } else {
                                             ui.colored_label(egui::Color32::WHITE, line);
@@ -173,7 +373,7 @@ fn main() -> eframe::Result {
                 if textedit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !message.is_empty() {
                     let _ = stream.write_all(format!("msg|{}", message).as_bytes());
                     message.clear();
-                }
+                }}
             } else if screen == 2 {
                 ui.heading("error reading server data");
                 ui.label("the server may be down or unreachable.");

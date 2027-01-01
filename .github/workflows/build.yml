@@ -36,4 +36,22 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: AuroraChat Windows Automatic Build (could be unfinished!)
-          path: ./target/x86_64-pc-windows-gnu/debug/aurorachat-windows.exe
+          path: ./target/x86_64-pc-windows-gnu/debug/aurorachat-rust.exe
+  build-linux:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: checkout
+        uses: actions/checkout@v6
+
+      - name: install scary rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: build
+        run: cargo build
+
+      - name: upload linux
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux build
+          path: target/debug/aurorachat-rust

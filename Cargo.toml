@@ -1,5 +1,5 @@
 [package]
-name = "aurorachat-windows"
+name = "aurorachat-rust"
 version = "0.7.0"
 edition = "2024"
 
@@ -8,3 +8,6 @@ eframe = "0.36.1"
 egui = "0.36.1"
 egui_extras = { version = "0.36.1", features = ["http", "image", "gif"] }
 image = { version = "0.25.6", default-features = false, features = ["png"] }
+rfd = "0.15"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
