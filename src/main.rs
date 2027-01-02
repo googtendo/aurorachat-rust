@@ -167,7 +167,7 @@ fn main() -> eframe::Result {
     let args: Vec<String> = env::args().collect();
     let server_address = args.get(1)
     .cloned()
-    .unwrap_or_else(|| "127.0.0.1:7070".to_string());
+    .unwrap_or_else(|| "144.217.26.87:7070".to_string());
     let server_host = server_address.rsplit_once(':')
     .map(|(host, _)| host)
     .unwrap_or(&server_address);
