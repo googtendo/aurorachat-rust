@@ -8,7 +8,7 @@ use std::env;
 use std::path::PathBuf;
 use std::fs;
 
-fn on_data(data: &[u8], messages: &str, motd: &mut Option<String>, rules: &mut Option<String>) -> String {
+fn on_data(data: &[u8], messages: &str, motd: &mut Option<String>, rules: &mut Option<String>, profile: &mut Option<(String, Option<String>)>) -> String {
     let msg = String::from_utf8_lossy(data);
     let mut returnstr: String = messages.to_owned();
     for line in msg.split("\n").collect::<Vec<_>>() {
@@ -27,6 +27,16 @@ fn on_data(data: &[u8], messages: &str, motd: &mut Option<String>, rules: &mut O
             *motd = Some(urldecode(response.trim_end_matches('\r').trim_end_matches('|')));
         } else if let Some(response) = line.strip_prefix("rules|") {
             *rules = Some(urldecode(response.trim_end_matches('\r').trim_end_matches('|')));
+        } else if let Some(response) = line.strip_prefix("profile|") {
+            let parts = response.trim_end_matches('\r').split('|').collect::<Vec<_>>();
+            if parts.len() >= 2 {
+                let bio = if parts[1].is_empty() {
+                    None
+                } else {
+                    Some(urldecode(parts[1]))
+                };
+                *profile = Some((urldecode(parts[0]), bio));
+            }
         }
     }
     return returnstr;
@@ -157,7 +167,7 @@ fn main() -> eframe::Result {
     let args: Vec<String> = env::args().collect();
     let server_address = args.get(1)
     .cloned()
-    .unwrap_or_else(|| "144.217.26.87:7070".to_string());
+    .unwrap_or_else(|| "127.0.0.1:7070".to_string());
     let server_host = server_address.rsplit_once(':')
     .map(|(host, _)| host)
     .unwrap_or(&server_address);
@@ -190,9 +200,11 @@ fn main() -> eframe::Result {
     let messages = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let motd = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
     let rules = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let profile = std::sync::Arc::new(std::sync::Mutex::new(None::<(String, Option<String>)>));
     let messages_thread = messages.clone();
     let motd_thread = motd.clone();
     let rules_thread = rules.clone();
+    let profile_thread = profile.clone();
     thread::spawn(move || {
         let mut buf = [0u8; 2048];
         loop {
@@ -202,7 +214,8 @@ fn main() -> eframe::Result {
                     let mut messages = messages_thread.lock().unwrap();
                     let mut motd = motd_thread.lock().unwrap();
                     let mut rules = rules_thread.lock().unwrap();
-                    let new_msg = on_data(&buf[..n], &messages, &mut motd, &mut rules);
+                    let mut profile = profile_thread.lock().unwrap();
+                    let new_msg = on_data(&buf[..n], &messages, &mut motd, &mut rules, &mut profile);
                     *messages = new_msg;
                 }
                 Err(_) => break,
@@ -222,7 +235,12 @@ fn main() -> eframe::Result {
     }
     let mut message: String = String::new();
     let mut channel: String = "general".to_string();
-    let options = eframe::NativeOptions::default();
+    let iconbyte = include_bytes!("../assets/auc.png");
+    let icon = image::load_from_memory(iconbyte).expect("failed to load icon").to_rgba8();
+    let (width, height) = icon.dimensions();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_icon(egui::IconData {rgba: icon.into_raw(), width, height,}), ..Default::default()
+    };
     let (upload_tx, upload_rx) = std::sync::mpsc::channel::<Result<String, String>>();
     let mut uploading = false;
     let mut upload_status = String::new();
@@ -230,6 +248,10 @@ fn main() -> eframe::Result {
     let mut rulesee = false;
     let mut motdread = String::new();
     let mut ruleread = String::new();
+    let mut profilesee = false;
+    let mut profileload = false;
+    let mut googprofile = String::new();
+    let mut bio = None::<String>;
     eframe::run_ui_native("AuroraChat Windows", options, move |ctx, _frame| {
         ctx.set_visuals(egui::Visuals::dark());
         egui_extras::install_image_loaders(ctx);
@@ -239,7 +261,12 @@ fn main() -> eframe::Result {
         if let Some(response) = rules.lock().unwrap().take() {
             ruleread = response;
         }
-        if (motdsee && motdread  == "loading") || (rulesee && ruleread == "loading") {
+        if let Some((name, response_bio)) = profile.lock().unwrap().take() {
+            googprofile = name;
+            bio = response_bio;
+            profileload = false;
+        }
+        if (motdsee && motdread  == "loading") || (rulesee && ruleread == "loading") || profileload {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -296,7 +323,7 @@ fn main() -> eframe::Result {
                     if uploading {
                         ui.spinner();
                     }
-                    if !motdsee && !rulesee {
+                    if !motdsee && !rulesee && !profilesee {
                         if ui.button("motd").clicked() {
                             *motd.lock().unwrap() = None;
                             motdread = "loading".to_string();
@@ -317,16 +344,25 @@ fn main() -> eframe::Result {
                         let _ = stream.write_all(&format!("join|{}|\nhistory|", channel).into_bytes());
                     }
                 });
-                if motdsee || rulesee {
+                if motdsee || rulesee || profilesee {
                     ui.horizontal(|ui| {
-                        ui.heading(if motdsee { "motd" } else { "rules" });
+                        ui.heading(if motdsee { "motd" } else if rulesee { "rules" } else { &googprofile });
                         if ui.button("back").clicked() {
                             motdsee = false;
                             rulesee = false;
+                            profilesee = false;
                         }
                     });
                     ScrollArea::vertical().show(ui, |ui| {
-                        ui.label(if motdsee { &motdread } else { &ruleread });
+                        ui.label(if motdsee { &motdread } else if rulesee { &ruleread } else { "" });
+                        if profilesee {
+                        if profileload {
+                            ui.spinner();
+                            ui.label("loading");
+                        } else {
+                            ui.label(bio.as_deref().unwrap_or("no bio"));
+                        }
+                        }
                     });
                 } else {
                 let input_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y * 2.0;
@@ -341,13 +377,29 @@ fn main() -> eframe::Result {
                             |ui| {
                                 let message_text = messages.lock().unwrap().clone();
                                 for line in message_text.lines() {
+                                    let mut profileclick = None::<String>;
                                     if let Some((sender, content)) = line.split_once(": ") {
+                                        let senderinfo = sender.rsplit_once('<').and_then(|(prefix, name)| {name.strip_suffix('>').map(|name|(prefix, name))});
                                         if (content.starts_with("http://") || content.starts_with("https://")) && content.contains("/embeds/")
                                         {
                                             ui.add_space(8.0);
                                             ui.group(|ui| {
                                                 ui.vertical(|ui| {
-                                                    ui.label(sender);
+                                                    if let Some((prefix, name)) = senderinfo {
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(prefix);
+                                                            if ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(format!("<{}>", name))
+                                                                    .color(egui::Color32::WHITE)
+                                                                ).sense(egui::Sense::click())
+                                                            ).clicked() {
+                                                                profileclick = Some(name.to_string());
+                                                            }
+                                                        });
+                                                    } else {
+                                                        ui.label(sender);
+                                                    }
                                                     ui.add_space(4.0);
                                                     let image_url = format!("{content}?format=embed.gif");
                                                     ui.add(
@@ -359,10 +411,37 @@ fn main() -> eframe::Result {
                                             });
                                             ui.add_space(8.0);
                                         } else {
-                                            ui.colored_label(egui::Color32::WHITE, line);
+                                            if let Some((prefix, name)) = senderinfo {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                                    ui.label(prefix);
+                                                    if ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(format!("<{}>", name))
+                                                            .color(egui::Color32::WHITE)
+                                                        ).sense(egui::Sense::click())
+                                                    ).clicked() {
+                                                        profileclick = Some(name.to_string());
+                                                    }
+                                                    ui.label(": ");
+                                                    ui.label(content);
+                                                });
+                                            } else {
+                                                ui.colored_label(egui::Color32::WHITE, line);
+                                            }
                                         }
                                     } else {
                                         ui.colored_label(egui::Color32::WHITE, line);
+                                    }
+                                    if let Some(name) = profileclick {
+                                        *profile.lock().unwrap() = None;
+                                        googprofile = name.clone();
+                                        bio = None;
+                                        profileload = true;
+                                        profilesee = true;
+                                        let _ = stream.write_all(
+                                            format!("profile|getbio|{}|\n", name).as_bytes()
+                                        );
                                     }
                                 }
                             },
